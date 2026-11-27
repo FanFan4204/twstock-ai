@@ -212,12 +212,13 @@ class StockDB:
         quarter_dict = {"Q1": 1, "Q2": 2, "Q3": 3, "Q4": 4}
         return int(year) * 10 + quarter_dict[quarter]
 
-    def renew_quarterly_frequency_basic(self, workers=4, req_interval=0.2):
-        """更新季頻基本資訊（自 Yahoo 股市頁面抓取）。
+    def renew_quarterly_frequency_basic(self, workers=4, req_interval=0.4):
+        """更新季頻基本資訊（yfinance quarterly_income_stmt）。
 
         每檔股票的抓取彼此獨立，用 workers 個執行緒併發；
-        只插入「比資料庫中該股最新季度更新」的列，
-        不再依賴主鍵衝突去重（舊版會因此整批靜默失敗）。
+        只插入「比資料庫中該股最新季度更新」的列。
+        yfinance 提供最近 6~7 季，可回填錯過的季度
+        （教材原本的 Yahoo 網頁刮取在 2026 年改版後只剩最新一季，已棄用）。
         """
         cursor = self.conn.execute(
             'SELECT 年份, 季度 FROM 季頻 ORDER BY 年份 DESC, 季度 DESC LIMIT 1')
@@ -255,7 +256,7 @@ class StockDB:
         done, inserted = 0, 0
 
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = {pool.submit(self._scrape_quarterly, sid, limiter): sid
+            futures = {pool.submit(self._fetch_quarterly, sid, limiter): sid
                        for sid in ids}
             for fut in as_completed(futures):
                 sid = futures[fut]
@@ -298,29 +299,54 @@ class StockDB:
             return combined
         return combined[combined.apply(keep, axis=1)]
 
-    def _scrape_quarterly(self, sid, rate_limiter=None):
-        """抓取單一股票的季頻財報（純網路部分，可併發）。"""
-        urls = [f'https://tw.stock.yahoo.com/quote/{sid}.TW/income-statement',
-                f'https://tw.stock.yahoo.com/quote/{sid}.TW/eps']
+    def _fetch_quarterly(self, sid, rate_limiter=None):
+        """抓取單一股票的季頻財報（yfinance，純網路部分，可併發）。"""
         if rate_limiter is not None:
             rate_limiter.wait()
-        df = self.url_find(urls[0]).transpose()
-        df.columns = df.iloc[0]
-        df = df[1:]
-        df.insert(0, '年度/季別', df.index)
-        df.columns.name = None
-        df = df.reset_index(drop=True)
+        inc = yf.Ticker(f'{sid}.TW').quarterly_income_stmt
+        if inc is None or len(inc.columns) == 0:
+            return pd.DataFrame(columns=['股號', '年份', '季度', '營業收入',
+                                         '營業費用', '稅後淨利', '每股盈餘'])
+        return self._yf_income_stmt_to_rows(sid, inc)
 
-        if rate_limiter is not None:
-            rate_limiter.wait()
-        df_eps = self.url_find(urls[1])
-        combined = df.merge(df_eps, on='年度/季別')
-        combined = combined.iloc[:, [0, 1, 3, 5, 6]].copy()
-        combined[['年份', '季度']] = combined['年度/季別'].str.split(' ', expand=True)
-        combined = combined.drop(columns=['年度/季別'])
-        combined = combined[['年份', '季度', '營業收入', '營業費用', '稅後淨利', '每股盈餘']]
-        combined.insert(0, '股號', sid)
-        return combined
+    @staticmethod
+    def _yf_income_stmt_to_rows(sid, inc):
+        """把 yfinance quarterly_income_stmt 轉成季頻資料表格式的列。
+
+        單位換算：yfinance 金額是「元」，資料庫沿用教材格式的「千元」，
+        營業收入/營業費用/稅後淨利除以 1000；每股盈餘本來就是元，不換算。
+        季尾月份對應：3→Q1、6→Q2、9→Q3、12→Q4。
+        """
+        def pick(col, candidates):
+            for name in candidates:
+                if name in inc.index:
+                    v = inc.loc[name, col]
+                    if pd.notna(v):
+                        return v
+            return float('nan')
+
+        rows = []
+        for col in inc.columns:
+            revenue = pick(col, ('Total Revenue',))
+            expense = pick(col, ('Operating Expense',))
+            income = pick(col, ('Net Income', 'Net Income Common Stockholders'))
+            eps = pick(col, ('Basic EPS', 'Diluted EPS'))
+            if all(pd.isna(v) for v in (revenue, expense, income, eps)):
+                continue  # 整季沒資料（yfinance 最舊的一季常缺營收）
+            quarter = {3: 'Q1', 6: 'Q2', 9: 'Q3', 12: 'Q4'}.get(col.month)
+            if quarter is None:
+                continue  # 非標準季尾，跳過
+            rows.append({
+                '股號': sid,
+                '年份': str(col.year),
+                '季度': quarter,
+                '營業收入': revenue / 1000 if pd.notna(revenue) else revenue,
+                '營業費用': expense / 1000 if pd.notna(expense) else expense,
+                '稅後淨利': income / 1000 if pd.notna(income) else income,
+                '每股盈餘': eps,
+            })
+        return pd.DataFrame(rows, columns=['股號', '年份', '季度', '營業收入',
+                                           '營業費用', '稅後淨利', '每股盈餘'])
 
     def url_find(self, url):
         """從 Yahoo 股市頁面解析財報表格。"""

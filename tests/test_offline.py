@@ -287,6 +287,34 @@ def test_renew_daily_parallel():
         db.close()
 
 
+# ── 12. yfinance 季頻轉換（單位/季度對映/NaN 過濾）─
+def test_yf_income_stmt_to_rows():
+    from twstock_ai import StockDB
+    import numpy as np
+    cols = pd.to_datetime(['2026-09-30', '2026-06-30', '2025-06-30'])
+    inc = pd.DataFrame({
+        cols[0]: [1494243284000.0, 116436437000.0, 763340827000.0, 29.43],
+        cols[1]: [1270380250000.0, 100000000000.0, 600000000000.0, 27.25],
+        cols[2]: [np.nan, np.nan, np.nan, np.nan],  # 整季缺資料應被丟棄
+    }, index=['Total Revenue', 'Operating Expense', 'Net Income', 'Basic EPS']).T
+    # transpose 後 index 是季尾日期、columns 是科目——轉回 yfinance 的方向
+    inc = inc.T
+
+    out = StockDB._yf_income_stmt_to_rows('2330', inc)
+    assert len(out) == 2, out  # 全 NaN 季被丟掉
+    q3 = out[out['季度'] == 'Q3'].iloc[0]
+    assert q3['年份'] == '2026'
+    assert q3['營業收入'] == 1494243284.0, q3['營業收入']  # 元 → 千元
+    assert q3['營業費用'] == 116436437.0
+    assert q3['稅後淨利'] == 763340827.0
+    assert q3['每股盈餘'] == 29.43  # EPS 不換算
+    q2 = out[out['季度'] == 'Q2'].iloc[0]
+    assert q2['每股盈餘'] == 27.25
+    # 空表不炸
+    empty = StockDB._yf_income_stmt_to_rows('9999', inc.iloc[:, 0:0])
+    assert len(empty) == 0
+
+
 if __name__ == '__main__':
     tests = [
         ('import 測試', test_imports),
@@ -301,6 +329,7 @@ if __name__ == '__main__':
         ('stock_advanced 日期補救', test_stock_advanced_date_backfill),
         ('季頻新季度過濾', test_filter_new_quarters),
         ('renew_daily 併發分批寫入', test_renew_daily_parallel),
+        ('yfinance 季頻轉換', test_yf_income_stmt_to_rows),
     ]
     print('=== twstock-ai 離線驗證 ===')
     for name, fn in tests:
