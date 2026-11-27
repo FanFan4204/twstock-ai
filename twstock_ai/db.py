@@ -25,6 +25,7 @@ import pandas as pd
 import requests
 import yfinance as yf
 from bs4 import BeautifulSoup
+from tqdm.auto import tqdm
 
 from ._utils import http_get_json, default_data_dir, RateLimiter
 
@@ -195,7 +196,9 @@ class StockDB:
             df = df_new[~mask]
             print('要更新的公司：', df)
 
-        for sid, name, industry in zip(df['股號'], df['股名'], df['產業別']):
+        for sid, name, industry in tqdm(
+                zip(df['股號'], df['股名'], df['產業別']),
+                desc='更新公司資料', unit='家', total=len(df)):
             try:
                 stock = yf.Ticker(sid + ".TW")
                 shares = stock.info.get('sharesOutstanding')
@@ -253,27 +256,33 @@ class StockDB:
         latest_map = self._latest_quarter_map()
         ids = self.stock_name()['股號'].tolist()
         limiter = RateLimiter(req_interval)
-        done, inserted = 0, 0
+        inserted = 0
 
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = {pool.submit(self._fetch_quarterly, sid, limiter): sid
                        for sid in ids}
-            for fut in as_completed(futures):
+            pbar = tqdm(as_completed(futures), desc='季頻更新', unit='檔', total=len(ids))
+            failures = []
+            for fut in pbar:
                 sid = futures[fut]
                 try:
                     combined = fut.result()
                 except Exception as e:  # noqa: BLE001 — 單一股票失敗繼續
-                    print(f'{sid} 季頻更新失敗：{e}')
-                    done += 1
+                    failures.append(f'{sid}: {e}')
                     continue
                 rows = self._filter_new_quarters(combined, latest_map.get(sid, 0))
                 if len(rows) > 0:
                     rows.to_sql('季頻', self.conn, if_exists='append', index=False)
                     self.conn.commit()
                     inserted += len(rows)
-                done += 1
-                if done % 200 == 0 or done == len(ids):
-                    print(f'  季頻進度 {done}/{len(ids)}（新增 {inserted} 列）')
+                pbar.set_postfix({'新增': f'{inserted} 列'})
+            pbar.close()
+            if failures:
+                print(f'{len(failures)} 檔季頻抓取失敗：')
+                for msg in failures[:10]:
+                    print(' ', msg)
+                if len(failures) > 10:
+                    print(f'  ...（共 {len(failures)} 檔）')
         print(f'更新完成，共新增 {inserted} 列')
 
     def _latest_quarter_map(self):
@@ -374,7 +383,7 @@ class StockDB:
         frames = []
         total = math.ceil(len(stock_list) / batch)
 
-        for n in range(total):
+        for n in tqdm(range(total), desc='股價下載', unit='批'):
             chunk = stock_list[n * batch:(n + 1) * batch]
             df = None
             for attempt in range(1, retries + 1):
@@ -399,7 +408,6 @@ class StockDB:
                 sdf['Stock_Id'] = stock.replace('.TW', '')
                 frames.append(sdf)
 
-            print(f'  第 {n + 1}/{total} 批完成（累計 {len(frames)} 檔）')
             time.sleep(pause)
 
         if not frames:
@@ -542,7 +550,8 @@ class StockDB:
             futures = [pool.submit(self.stock_advanced, d, rate_limiter=limiter)
                        for d in date_list]
             batch_dates, batch_adv = [], []
-            for i, fut in enumerate(futures):
+            pbar = tqdm(futures, desc='TWSE 進階資料', unit='日')
+            for i, fut in enumerate(pbar):
                 d = date_list[i]
                 try:
                     df = fut.result()
@@ -556,8 +565,9 @@ class StockDB:
                 if len(batch_dates) >= batch_write or i == total - 1:
                     n = self._write_daily_batch(base_df, batch_dates, batch_adv)
                     written_rows += n
-                    print(f'  進度 {i + 1}/{total} 個交易日（累計寫入 {written_rows} 列）')
+                    pbar.set_postfix({'已寫入': f'{written_rows} 列'})
                     batch_dates, batch_adv = [], []
+            pbar.close()
 
         print(f'日頻更新完成，共寫入 {written_rows} 列')
 

@@ -10,3 +10,4 @@ langchain-classic>=1.0
 langchain-text-splitters>=1.0
 faiss-cpu>=1.7
 pdfplumber>=0.11
+tqdm>=4.66
