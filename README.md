@@ -42,9 +42,17 @@ stock_db.renew()   # 公司 + 日頻 + 季頻 全部更新
 
 更新流程已併發化，全量追補一年份的資料約 15~20 分鐘（舊版教材需 2 小時以上）：
 
-- `renew_daily(workers=3, req_interval=0.6, batch_write=30)`
+- `renew_daily(workers=3, req_interval=1.0, batch_write=30)`
   證交所進階資料跨日併發抓取、全域速率限制統一節流；
-  每 30 個交易日寫入一次，中途斷線只損失最後一批，重跑會自動接續
+  每 30 個交易日寫入一次，中途斷線只損失最後一批，重跑會自動接續。
+  **注意：req_interval 不要調快**——實測 1.7 req/s 持續近千次請求會被
+  TWSE 暫時封 IP（預設 1.0 是實測後的安全值）
+- `repair_daily_advanced(start_date, end_date=None)`
+  若 renew 中途曾被限流，進階欄位會出現 NULL 率異常的「死區」；
+  此方法掃描指定期間、只對異常的交易日重抓進階資料並 UPDATE 現有列，
+  不需要重跑整個 renew，可重複執行（已修復的天自動跳過）
+- 所有數值欄位入庫前會去掉 TWSE 的千分位逗號並轉 numeric
+  （未清理時含逗號值會以 TEXT 儲存，數值比較靜默錯誤）
 - `renew_quarterly_frequency_basic(workers=4)`
   季頻併發抓取，資料源為 yfinance `quarterly_income_stmt`（提供最近 6~7 季，
   可回填錯過的季度），且只插入比資料庫更新的季度。
