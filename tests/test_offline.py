@@ -137,8 +137,8 @@ def test_stock_advanced_guard():
             df = db.stock_advanced('20251124', pause=0)
             row = df[df['股號'] == '2330']
             assert len(row) == 1, df
-            assert row.iloc[0]['殖利率'] == '1.5'
-            assert row.iloc[0]['三大法人買賣超股數'] == '1000'
+            assert row.iloc[0]['殖利率'] == 1.5
+            assert row.iloc[0]['三大法人買賣超股數'] == 1000
             assert row.iloc[0]['日期'] == '2025-11-24'
             db.close()
     finally:
@@ -211,7 +211,7 @@ def test_stock_advanced_date_backfill():
             # 本益比失敗時 outer merge 結果原本沒有日期欄，應被補上
             assert '日期' in df.columns, df.columns
             assert df.iloc[0]['日期'] == '2025-11-24'
-            assert df.iloc[0]['三大法人買賣超股數'] == '1000'
+            assert df.iloc[0]['三大法人買賣超股數'] == 1000
             db.close()
     finally:
         dbmod.http_get_json = orig
@@ -315,6 +315,78 @@ def test_yf_income_stmt_to_rows():
     assert len(empty) == 0
 
 
+# ── 13. 逗號字串清理 + ETF 日期補齊 ─────────────
+def test_numeric_cleaning_and_etf_date():
+    from twstock_ai import StockDB
+    import twstock_ai.db as dbmod
+
+    def comma_json(url, **kw):
+        if 'BWIBBU' in url:
+            return {'stat': 'OK', 'fields': ['證券代號', '殖利率(%)', '本益比', '股價淨值比'],
+                    'data': [['2330', '1.5', '20', '3']]}  # ETF 0050 不在本益比資料
+        if 'T86' in url:
+            return {'stat': 'OK', 'fields': ['證券代號', '三大法人買賣超股數'],
+                    'data': [['2330', '-2,191,726'], ['0050', '231,175']]}
+        return {'stat': 'OK', 'tables': [{}, {'data': [['2330', 'x', '1,100', 'a', 'b', 'c', 'd', 'e', 'f', '50']]}]}
+
+    orig = dbmod.http_get_json
+    dbmod.http_get_json = comma_json
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = StockDB(os.path.join(tmp, 't.db'))
+            df = db.stock_advanced('20251124', pause=0)
+            r = df[df['股號'] == '2330'].iloc[0]
+            # 逗號字串要轉成數值
+            assert r['三大法人買賣超股數'] == -2191726, r['三大法人買賣超股數']
+            assert r['融資買入'] == 1100, r['融資買入']
+            import numpy as np
+            assert isinstance(r['三大法人買賣超股數'], (int, float, np.integer, np.floating))
+            # ETF 不在本益比資料，但日期要補齊不能是 NaN
+            etf = df[df['股號'] == '0050'].iloc[0]
+            assert etf['日期'] == '2025-11-24', f"ETF 日期變成 {etf['日期']}"
+            assert etf['三大法人買賣超股數'] == 231175
+            assert pd.isna(etf['殖利率'])  # ETF 本來就沒有本益比，結構性 NULL
+            db.close()
+    finally:
+        dbmod.http_get_json = orig
+
+
+# ── 14. repair_daily_advanced 回填 ───────────────
+def test_repair_daily_advanced():
+    from twstock_ai import StockDB
+
+    with tempfile.TemporaryDirectory() as tmp:
+        db = StockDB(os.path.join(tmp, 't.db'))
+        # 既有列：股價有、進階欄位 NULL（死區）
+        for sid in ('2330', '2317'):
+            db.conn.execute(
+                "INSERT INTO 日頻 (股號, 日期, 開盤價, 收盤價) VALUES (?, '2025-09-15', 100, 101)",
+                (sid,))
+        # 對照組：進階資料完整的日子（NULL 率低，不該被回填）
+        db.conn.execute(
+            "INSERT INTO 日頻 VALUES ('2330', '2025-09-16', 1, 1, 1, 1, 1, 1, "
+            "NULL, 2.0, 10, 1, 5, 6, 7)")
+        db.conn.commit()
+
+        def fake_advanced(date, rate_limiter=None):
+            return pd.DataFrame({
+                '股號': ['2330', '2317'], '日期': ['2025-09-15'] * 2,
+                '殖利率': [1.5, 2.5], '日本益比': [10.0, 20.0], '股價淨值比': [1.0, 1.0],
+                '三大法人買賣超股數': [100, 200], '融資買入': [30, 40], '融卷賣出': [50, 60]})
+        db.stock_advanced = fake_advanced
+
+        db.repair_daily_advanced('2025-09-01', '2025-09-30', req_interval=0)
+
+        r = db.get('日頻', where="股號='2330' AND 日期='2025-09-15'").iloc[0]
+        assert r['殖利率'] == 1.5, dict(r)
+        assert r['開盤價'] == 100, '股價欄位不應被更動'
+        assert r['融卷賣出'] == 50
+        # 對照組不該被碰到
+        r2 = db.get('日頻', where="股號='2330' AND 日期='2025-09-16'").iloc[0]
+        assert r2['殖利率'] == 2.0, '完整的日子不應被回填覆寫'
+        db.close()
+
+
 if __name__ == '__main__':
     tests = [
         ('import 測試', test_imports),
@@ -330,6 +402,8 @@ if __name__ == '__main__':
         ('季頻新季度過濾', test_filter_new_quarters),
         ('renew_daily 併發分批寫入', test_renew_daily_parallel),
         ('yfinance 季頻轉換', test_yf_income_stmt_to_rows),
+        ('逗號清理+ETF日期', test_numeric_cleaning_and_etf_date),
+        ('repair 回填', test_repair_daily_advanced),
     ]
     print('=== twstock-ai 離線驗證 ===')
     for name, fn in tests:

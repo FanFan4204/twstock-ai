@@ -436,6 +436,21 @@ class StockDB:
                 continue
         return None
 
+    @staticmethod
+    def _clean_numeric(df, columns):
+        """TWSE 回傳含逗號的數字字串（如 '-2,191,726'），去逗號轉 numeric。
+
+        不清理的話，含逗號的值會以 TEXT 存進 sqlite（REAL 欄位的型別親和性
+        只轉得了無逗號字串），造成數值比較靜默錯誤——原版教材 db 就有此污染。
+        無法解析的值（'-'、空字串）變 NaN，對應資料庫 NULL。
+        """
+        for c in columns:
+            if c in df.columns:
+                df[c] = pd.to_numeric(
+                    df[c].astype(str).str.replace(',', '', regex=False).str.strip(),
+                    errors='coerce')
+        return df
+
     def stock_advanced(self, date, pause=2, rate_limiter=None):
         """下載單一交易日的證交所進階資料（本益比/法人/融資券）。
 
@@ -500,17 +515,24 @@ class StockDB:
             merged = df if merged is None else merged.merge(df, on='股號', how='outer')
         if merged is None:
             return pd.DataFrame(columns=['股號', '日期'])
-        # 本益比來源失敗時合併結果會沒有日期欄，補上（outer merge 後才知道）
+        # 日期欄兩種缺口都要補：本益比來源失敗時整欄不存在；
+        # 而 ETF 等不在本益比資料的標的，outer merge 後該列日期會是 NaN
+        hyphen = datetime.strptime(date, '%Y%m%d').strftime('%Y-%m-%d')
         if '日期' not in merged.columns:
-            merged.insert(1, '日期', datetime.strptime(date, '%Y%m%d').strftime('%Y-%m-%d'))
-        return merged
+            merged.insert(1, '日期', hyphen)
+        else:
+            merged['日期'] = merged['日期'].fillna(hyphen)
+        return self._clean_numeric(
+            merged, ['殖利率', '日本益比', '股價淨值比',
+                     '三大法人買賣超股數', '融資買入', '融卷賣出'])
 
-    def renew_daily(self, workers=3, req_interval=0.6, batch_write=30):
+    def renew_daily(self, workers=3, req_interval=1.0, batch_write=30):
         """更新日頻基本資訊。
 
         證交所進階資料逐日抓取，但各交易日之間沒有相依性，因此用
         workers 個執行緒併發、全域速率限制器統一節流（req_interval 為
-        任意兩次 TWSE 請求的最小間隔秒數，預設 0.6 ≈ 1.7 req/s，仍屬保守）。
+        任意兩次 TWSE 請求的最小間隔秒數，預設 1.0 ≈ 1 req/s——
+        實測 1.7 req/s 持續近千次請求會被 TWSE 暫時封 IP，勿再調快）。
         每累積 batch_write 個交易日就寫入一次資料庫，中途斷線只損失最後一批。
         workers=1 且 req_interval 大時行為接近舊版序列模式。
         """
@@ -546,6 +568,7 @@ class StockDB:
         # 注意：futures 依照日期順序「消費」，批次寫入才是連續前段，
         # 中途斷線後重跑才能正確從 MAX(日期)+1 繼續
         written_rows = 0
+        empty_days = []
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = [pool.submit(self.stock_advanced, d, rate_limiter=limiter)
                        for d in date_list]
@@ -561,6 +584,8 @@ class StockDB:
                 batch_dates.append(d)
                 if df is not None and len(df) > 0:
                     batch_adv.append(df)
+                else:
+                    empty_days.append(d)
 
                 if len(batch_dates) >= batch_write or i == total - 1:
                     n = self._write_daily_batch(base_df, batch_dates, batch_adv)
@@ -570,6 +595,71 @@ class StockDB:
             pbar.close()
 
         print(f'日頻更新完成，共寫入 {written_rows} 列')
+        if empty_days:
+            print(f'⚠ 警告：{len(empty_days)}/{total} 個交易日的進階資料完全抓不到'
+                  '（可能曾被 TWSE 限流），這些日期的本益比/法人/融資券欄位會是 NULL。')
+            print('  過一段時間等限流解除後，可用 repair_daily_advanced() 回填，'
+                  '不需要重跑整個 renew。')
+        elif written_rows > 0:
+            print('進階資料全數抓取成功')
+
+    def repair_daily_advanced(self, start_date, end_date=None,
+                              workers=2, req_interval=1.5, null_threshold=0.5):
+        """回填指定期間內進階欄位缺失的交易日（修補限流造成的死區）。
+
+        掃描 start_date~end_date（'YYYY-MM-DD'，end_date 省略則到最新）之間
+        已存在於日頻的交易日，凡「殖利率 NULL 率超過 null_threshold」的日期
+        就重新抓取進階資料並 UPDATE 現有列——不更動股價欄位，也不新增列。
+        速率預設比 renew 更保守，因為通常是剛被限流完才需要修補。
+        """
+        if end_date is None:
+            end_date = datetime.now().strftime('%Y-%m-%d')
+
+        rows = self.conn.execute(
+            """SELECT 日期, COUNT(*) AS 總數,
+                      SUM(CASE WHEN 殖利率 IS NULL THEN 1 ELSE 0 END) AS null數
+               FROM 日頻 WHERE 日期 BETWEEN ? AND ?
+               GROUP BY 日期""", (start_date, end_date)).fetchall()
+        dead = [r[0] for r in rows if r[1] > 0 and r[2] / r[1] > null_threshold]
+        if not dead:
+            print('沒有需要回填的交易日')
+            return
+        print(f'{start_date}~{end_date} 之間有 {len(dead)} 個交易日需要回填')
+
+        limiter = RateLimiter(req_interval)
+        adv_cols = ['殖利率', '日本益比', '股價淨值比',
+                    '三大法人買賣超股數', '融資買入', '融卷賣出']
+        updated_days, failed_days = 0, []
+
+        def work(d):
+            compact = d.replace('-', '')
+            return d, self.stock_advanced(compact, rate_limiter=limiter)
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(work, d) for d in dead]
+            for fut in tqdm(futures, desc='回填進階資料', unit='日'):
+                d, df = fut.result()
+                if df is None or len(df) == 0:
+                    failed_days.append(d)
+                    continue
+                cols = [c for c in adv_cols if c in df.columns]
+                set_clause = ', '.join(f'{c}=?' for c in cols)
+                params = [
+                    tuple(None if pd.isna(row[c]) else row[c] for c in cols)
+                    + (row['股號'], d)
+                    for _, row in df.iterrows()
+                ]
+                cur = self.conn.executemany(
+                    f'UPDATE 日頻 SET {set_clause} WHERE 股號=? AND 日期=?', params)
+                self.conn.commit()
+                if cur.rowcount >= 0:
+                    updated_days += 1
+
+        print(f'回填完成：{updated_days}/{len(dead)} 個交易日已更新')
+        if failed_days:
+            print(f'⚠ 仍有 {len(failed_days)} 天抓不到（可能仍在限流）：')
+            print(' ', ', '.join(failed_days[:10]))
+            print('  等一段時間後再跑一次即可（已回填的天會自動跳過）')
 
     def _write_daily_batch(self, base_df, dates_compact, advance_frames):
         """把一批交易日的股價（left merge 進階資料）寫入日頻資料表。"""
