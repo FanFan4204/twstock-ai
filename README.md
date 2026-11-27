@@ -33,6 +33,20 @@ db = seven.pdf_loader('./StockGPT/PDF/113_2330.pdf', 600, 60)  # 建立向量庫
 result = seven.analyze_chain(db, '營收成長如何？')   # 檢索 + 摘要
 ```
 
+## 預建資料庫下載
+
+不想花時間 renew 的話，可直接下載已更新好的 stock.db（2015-01-05 ~ 2026-11-26，
+約 750MB）：
+
+```
+https://github.com/FanFan4204/twstock-ai/releases/download/db-2026-11/stock.db
+```
+
+SHA256：`7ae46ef5469dc60253447b8a7a8fd06ffc890cb57ffce0780eb3e8b9fe69ff01`
+
+已知缺口：2026-10-23 證交所本身未公佈進階資料（BWIBBU 等三個端點皆無資料），
+當天股價正常但本益比/法人/融資券欄位為 NULL，屬上游缺失無法回填。
+
 ## 資料庫更新（renew）
 
 ```python
