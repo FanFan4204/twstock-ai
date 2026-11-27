@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+*.egg
+
+# 測試與暫存
+.pytest_cache/
+.ipynb_checkpoints/
+
+# 本地資料（不小心上傳）
+StockGPT/
+*.db
+*.env
+.env

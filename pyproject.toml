@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "twstock-ai"
+version = "0.1.0"
+description = "台股 AI 輔助投資分析教學套件：股價資料庫、AI 選股、趨勢報告、年報分析"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = [
+    "pandas>=2.0",
+    "yfinance>=0.2.54",
+    "requests>=2.31",
+    "beautifulsoup4>=4.12",
+    "openai>=1.0",
+    "langchain>=1.0",
+    "langchain-openai>=1.0",
+    "langchain-community>=0.4",
+    "langchain-classic>=1.0",
+    "langchain-text-splitters>=1.0",
+    "faiss-cpu>=1.7",
+    "pdfplumber>=0.11",
+]
+
+[tool.setuptools.packages.find]
+include = ["twstock_ai*"]
