@@ -1,9 +1,30 @@
 """共用工具：環境偵測、HTTP 重試、預設路徑。"""
 import os
+import threading
 import time
 import requests
 
 _UA = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}
+
+
+class RateLimiter:
+    """執行緒安全的全域速率限制器。
+
+    保證任意兩次 wait() 放行之間至少間隔 min_interval 秒，
+    供多個 worker 共用，把併發請求壓成穩定的節奏。
+    """
+
+    def __init__(self, min_interval=0.6):
+        self.min_interval = min_interval
+        self._lock = threading.Lock()
+        self._last = 0.0
+
+    def wait(self):
+        with self._lock:
+            delta = time.monotonic() - self._last
+            if delta < self.min_interval:
+                time.sleep(self.min_interval - delta)
+            self._last = time.monotonic()
 
 
 def is_colab():

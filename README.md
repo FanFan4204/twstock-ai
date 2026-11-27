@@ -33,6 +33,23 @@ db = seven.pdf_loader('./StockGPT/PDF/113_2330.pdf', 600, 60)  # 建立向量庫
 result = seven.analyze_chain(db, '營收成長如何？')   # 檢索 + 摘要
 ```
 
+## 資料庫更新（renew）
+
+```python
+stock_db = StockDB('stock.db 路徑')
+stock_db.renew()   # 公司 + 日頻 + 季頻 全部更新
+```
+
+更新流程已併發化，全量追補一年份的資料約 15~20 分鐘（舊版教材需 2 小時以上）：
+
+- `renew_daily(workers=3, req_interval=0.6, batch_write=30)`
+  證交所進階資料跨日併發抓取、全域速率限制統一節流；
+  每 30 個交易日寫入一次，中途斷線只損失最後一批，重跑會自動接續
+- `renew_quarterly_frequency_basic(workers=4)`
+  季頻併發抓取，且只插入比資料庫更新的季度
+  （**注意**：Yahoo 股市頁面目前僅顯示最新一季營收明細，
+  季頻更新適合每季定期執行；無法用來回填多個錯過的季度）
+
 ## 與教材原始碼的差異
 
 功能介面一致（類別與方法同名），實作全部重寫，主要改善：

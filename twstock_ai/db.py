@@ -18,6 +18,7 @@ import os
 import sqlite3
 import time
 import math
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 
 import pandas as pd
@@ -25,7 +26,7 @@ import requests
 import yfinance as yf
 from bs4 import BeautifulSoup
 
-from ._utils import http_get_json, default_data_dir
+from ._utils import http_get_json, default_data_dir, RateLimiter
 
 TWSE_URLS = (
     'https://www.twse.com.tw/rwd/zh/afterTrading/BWIBBU_d'
@@ -211,8 +212,13 @@ class StockDB:
         quarter_dict = {"Q1": 1, "Q2": 2, "Q3": 3, "Q4": 4}
         return int(year) * 10 + quarter_dict[quarter]
 
-    def renew_quarterly_frequency_basic(self):
-        """更新季頻基本資訊（自 Yahoo 股市頁面抓取）。"""
+    def renew_quarterly_frequency_basic(self, workers=4, req_interval=0.2):
+        """更新季頻基本資訊（自 Yahoo 股市頁面抓取）。
+
+        每檔股票的抓取彼此獨立，用 workers 個執行緒併發；
+        只插入「比資料庫中該股最新季度更新」的列，
+        不再依賴主鍵衝突去重（舊版會因此整批靜默失敗）。
+        """
         cursor = self.conn.execute(
             'SELECT 年份, 季度 FROM 季頻 ORDER BY 年份 DESC, 季度 DESC LIMIT 1')
         m_date = cursor.fetchone()
@@ -242,34 +248,79 @@ class StockDB:
             print("不用更新")
             return
 
-        print('更新季頻')
-        ids_df = self.stock_name()
-        for sid in ids_df['股號']:
-            try:
-                urls = [f'https://tw.stock.yahoo.com/quote/{sid}.TW/income-statement',
-                        f'https://tw.stock.yahoo.com/quote/{sid}.TW/eps']
-                df = self.url_find(urls[0]).transpose()
-                df.columns = df.iloc[0]
-                df = df[1:]
-                df.insert(0, '年度/季別', df.index)
-                df.columns.name = None
-                df = df.reset_index(drop=True)
+        print(f'更新季頻（{workers} workers 併發）')
+        latest_map = self._latest_quarter_map()
+        ids = self.stock_name()['股號'].tolist()
+        limiter = RateLimiter(req_interval)
+        done, inserted = 0, 0
 
-                df_eps = self.url_find(urls[1])
-                combined = df.merge(df_eps, on='年度/季別')
-                combined = combined.iloc[:, [0, 1, 3, 5, 6]]
-                combined[['年份', '季度']] = combined['年度/季別'].str.split(' ', expand=True)
-                combined = combined.drop(columns=['年度/季別'])
-                combined = combined[['年份', '季度', '營業收入', '營業費用', '稅後淨利', '每股盈餘']]
-                combined.insert(0, '股號', sid)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {pool.submit(self._scrape_quarterly, sid, limiter): sid
+                       for sid in ids}
+            for fut in as_completed(futures):
+                sid = futures[fut]
                 try:
-                    combined.to_sql('季頻', self.conn, if_exists='append', index=False)
-                except Exception:  # noqa: BLE001
+                    combined = fut.result()
+                except Exception as e:  # noqa: BLE001 — 單一股票失敗繼續
+                    print(f'{sid} 季頻更新失敗：{e}')
+                    done += 1
                     continue
-                print(sid)
-            except Exception as e:  # noqa: BLE001 — 單一股票失敗繼續
-                print(f'{sid} 季頻更新失敗：{e}')
-        print("更新完成")
+                rows = self._filter_new_quarters(combined, latest_map.get(sid, 0))
+                if len(rows) > 0:
+                    rows.to_sql('季頻', self.conn, if_exists='append', index=False)
+                    self.conn.commit()
+                    inserted += len(rows)
+                done += 1
+                if done % 200 == 0 or done == len(ids):
+                    print(f'  季頻進度 {done}/{len(ids)}（新增 {inserted} 列）')
+        print(f'更新完成，共新增 {inserted} 列')
+
+    def _latest_quarter_map(self):
+        """資料庫中每檔股票的最新季度，以 quarter_to_int 的整數表示。"""
+        latest = {}
+        for sid, yr, q in self.conn.execute('SELECT 股號, 年份, 季度 FROM 季頻'):
+            try:
+                key = self.quarter_to_int(str(yr), str(q))
+            except (ValueError, KeyError, TypeError):
+                continue
+            if key > latest.get(sid, 0):
+                latest[sid] = key
+        return latest
+
+    def _filter_new_quarters(self, combined, threshold):
+        """只留下比 threshold（quarter_to_int 整數）新的季度列。"""
+        def keep(r):
+            try:
+                return self.quarter_to_int(str(r['年份']), str(r['季度'])) > threshold
+            except (ValueError, KeyError, TypeError):
+                return False
+        if combined.empty:
+            return combined
+        return combined[combined.apply(keep, axis=1)]
+
+    def _scrape_quarterly(self, sid, rate_limiter=None):
+        """抓取單一股票的季頻財報（純網路部分，可併發）。"""
+        urls = [f'https://tw.stock.yahoo.com/quote/{sid}.TW/income-statement',
+                f'https://tw.stock.yahoo.com/quote/{sid}.TW/eps']
+        if rate_limiter is not None:
+            rate_limiter.wait()
+        df = self.url_find(urls[0]).transpose()
+        df.columns = df.iloc[0]
+        df = df[1:]
+        df.insert(0, '年度/季別', df.index)
+        df.columns.name = None
+        df = df.reset_index(drop=True)
+
+        if rate_limiter is not None:
+            rate_limiter.wait()
+        df_eps = self.url_find(urls[1])
+        combined = df.merge(df_eps, on='年度/季別')
+        combined = combined.iloc[:, [0, 1, 3, 5, 6]].copy()
+        combined[['年份', '季度']] = combined['年度/季別'].str.split(' ', expand=True)
+        combined = combined.drop(columns=['年度/季別'])
+        combined = combined[['年份', '季度', '營業收入', '營業費用', '稅後淨利', '每股盈餘']]
+        combined.insert(0, '股號', sid)
+        return combined
 
     def url_find(self, url):
         """從 Yahoo 股市頁面解析財報表格。"""
@@ -351,17 +402,28 @@ class StockDB:
                 continue
         return None
 
-    def stock_advanced(self, date, pause=2):
+    def stock_advanced(self, date, pause=2, rate_limiter=None):
         """下載單一交易日的證交所進階資料（本益比/法人/融資券）。
 
         任一來源失敗只會缺該來源的欄位，不會讓整個更新流程中斷。
         date 格式：YYYYMMDD。
+        給定 rate_limiter 時由外部統一節流（併發模式），
+        否則用內建的 pause 秒數在請求之間休息（單機模式）。
         """
         frames = {}
 
+        def fetch(url):
+            if rate_limiter is not None:
+                rate_limiter.wait()
+            return http_get_json(url, retries=2)
+
+        def pacing():
+            if rate_limiter is None:
+                time.sleep(pause)
+
         # 本益比、殖利率、股價淨值比
         try:
-            j1 = http_get_json(TWSE_URLS[0].format(date=date), retries=2)
+            j1 = fetch(TWSE_URLS[0].format(date=date))
             if j1.get('stat') == 'OK':
                 df1 = pd.DataFrame(j1['data'], columns=j1['fields'])
                 df1 = df1[['證券代號', '殖利率(%)', '本益比', '股價淨值比']]
@@ -370,11 +432,11 @@ class StockDB:
                 frames['pe'] = df1
         except Exception as e:  # noqa: BLE001
             print(f'  {date} 本益比資料失敗：{e}')
-        time.sleep(pause)
+        pacing()
 
         # 三大法人買賣超
         try:
-            j2 = http_get_json(TWSE_URLS[1].format(date=date), retries=2)
+            j2 = fetch(TWSE_URLS[1].format(date=date))
             if j2.get('stat') == 'OK':
                 df2 = pd.DataFrame(j2['data'], columns=j2['fields'])
                 df2 = df2[['證券代號', '三大法人買賣超股數']]
@@ -382,11 +444,11 @@ class StockDB:
                 frames['inst'] = df2
         except Exception as e:  # noqa: BLE001
             print(f'  {date} 法人資料失敗：{e}')
-        time.sleep(pause)
+        pacing()
 
         # 融資融券
         try:
-            j3 = http_get_json(TWSE_URLS[2].format(date=date), retries=2)
+            j3 = fetch(TWSE_URLS[2].format(date=date))
             if j3.get('stat') == 'OK':
                 data = pd.DataFrame(j3['tables'][1]['data'])
                 df3 = data.iloc[:, [0, 2, 9]]
@@ -394,7 +456,7 @@ class StockDB:
                 frames['margin'] = df3
         except Exception as e:  # noqa: BLE001
             print(f'  {date} 融資融券資料失敗：{e}')
-        time.sleep(pause)
+        pacing()
 
         if not frames:
             return pd.DataFrame(columns=['股號', '日期'])
@@ -402,10 +464,22 @@ class StockDB:
         merged = None
         for df in frames.values():
             merged = df if merged is None else merged.merge(df, on='股號', how='outer')
-        return merged if merged is not None else pd.DataFrame(columns=['股號', '日期'])
+        if merged is None:
+            return pd.DataFrame(columns=['股號', '日期'])
+        # 本益比來源失敗時合併結果會沒有日期欄，補上（outer merge 後才知道）
+        if '日期' not in merged.columns:
+            merged.insert(1, '日期', datetime.strptime(date, '%Y%m%d').strftime('%Y-%m-%d'))
+        return merged
 
-    def renew_daily(self, twse_pause=5):
-        """更新日頻基本資訊。twse_pause 為每個交易日之間的休息秒數（防限流）。"""
+    def renew_daily(self, workers=3, req_interval=0.6, batch_write=30):
+        """更新日頻基本資訊。
+
+        證交所進階資料逐日抓取，但各交易日之間沒有相依性，因此用
+        workers 個執行緒併發、全域速率限制器統一節流（req_interval 為
+        任意兩次 TWSE 請求的最小間隔秒數，預設 0.6 ≈ 1.7 req/s，仍屬保守）。
+        每累積 batch_write 個交易日就寫入一次資料庫，中途斷線只損失最後一批。
+        workers=1 且 req_interval 大時行為接近舊版序列模式。
+        """
         cursor = self.conn.execute('SELECT MAX(日期) FROM 日頻 WHERE 開盤價 IS NOT NULL')
         m_date = cursor.fetchone()[0]
         print('日頻基本資料的最後更新日：', m_date)
@@ -425,30 +499,60 @@ class StockDB:
 
         date_list = base_df['日期'].str.replace('-', '').unique().tolist()
         if date_list:
-            date_list.pop()  # 最後一天資料可能不完整，跳過
+            date_list.pop()  # 最後一天資料可能不完整，跳過（下次更新會補上完整版）
 
-        print("更新日本益比、融資融卷、三大法人資料")
         if len(date_list) == 0:
             print('不用更新!')
             return
 
-        advance_frames = []
-        for date in date_list:
-            df = self.stock_advanced(date)
-            if len(df) > 0:
-                advance_frames.append(df)
-            print("完成更新:", date)
-            time.sleep(twse_pause)
+        total = len(date_list)
+        print(f"更新日本益比、融資融卷、三大法人資料（{total} 個交易日，{workers} workers 併發）")
+        limiter = RateLimiter(req_interval)
 
+        # 注意：futures 依照日期順序「消費」，批次寫入才是連續前段，
+        # 中途斷線後重跑才能正確從 MAX(日期)+1 繼續
+        written_rows = 0
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(self.stock_advanced, d, rate_limiter=limiter)
+                       for d in date_list]
+            batch_dates, batch_adv = [], []
+            for i, fut in enumerate(futures):
+                d = date_list[i]
+                try:
+                    df = fut.result()
+                except Exception as e:  # noqa: BLE001 — 單日失敗只缺進階欄位
+                    print(f'  {d} 進階資料失敗：{e}')
+                    df = None
+                batch_dates.append(d)
+                if df is not None and len(df) > 0:
+                    batch_adv.append(df)
+
+                if len(batch_dates) >= batch_write or i == total - 1:
+                    n = self._write_daily_batch(base_df, batch_dates, batch_adv)
+                    written_rows += n
+                    print(f'  進度 {i + 1}/{total} 個交易日（累計寫入 {written_rows} 列）')
+                    batch_dates, batch_adv = [], []
+
+        print(f'日頻更新完成，共寫入 {written_rows} 列')
+
+    def _write_daily_batch(self, base_df, dates_compact, advance_frames):
+        """把一批交易日的股價（left merge 進階資料）寫入日頻資料表。"""
+        hyphen = {f'{d[:4]}-{d[4:6]}-{d[6:8]}' for d in dates_compact}
+        part = base_df[base_df['日期'].isin(hyphen)]
+        if part.empty:
+            return 0
         if advance_frames:
-            advance_df = pd.concat(advance_frames, ignore_index=True)
-            final_df = pd.merge(base_df, advance_df, on=['日期', '股號'], how='left')
+            adv = pd.concat(advance_frames, ignore_index=True)
+            final = pd.merge(part, adv, on=['日期', '股號'], how='left')
         else:
-            print('進階資料全部抓不到，只寫入股價資料')
-            final_df = base_df
-
-        print(final_df)
-        final_df.to_sql('日頻', self.conn, if_exists='append', index=False)
+            final = part
+        try:
+            final.to_sql('日頻', self.conn, if_exists='append', index=False)
+            self.conn.commit()
+        except Exception as e:  # noqa: BLE001 — 例如主鍵衝突（部分日期已存在）
+            print(f'  批次寫入失敗（{dates_compact[0]}~{dates_compact[-1]}）：{e}')
+            return 0
+        return len(final)
 
     # 顯示所有資料表的結構及索引資訊
     def table_info(self):

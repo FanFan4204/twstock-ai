@@ -177,6 +177,116 @@ def test_ai_debug_structure():
     assert '```' not in code
 
 
+# ── 8. RateLimiter 節流 ─────────────────────────
+def test_rate_limiter():
+    import time
+    from twstock_ai._utils import RateLimiter
+    limiter = RateLimiter(0.1)
+    t0 = time.monotonic()
+    for _ in range(4):
+        limiter.wait()
+    elapsed = time.monotonic() - t0
+    assert elapsed >= 0.27, f'4 次放行應間隔近 3 個間隔（含時脈誤差），實際 {elapsed:.3f}s'
+
+
+# ── 9. stock_advanced 缺本益比來源仍補日期 ──────
+def test_stock_advanced_date_backfill():
+    from twstock_ai import StockDB
+    import twstock_ai.db as dbmod
+
+    def partial_json(url, **kw):
+        if 'BWIBBU' in url:
+            raise ValueError('被限流')  # 本益比來源失敗
+        if 'T86' in url:
+            return {'stat': 'OK', 'fields': ['證券代號', '三大法人買賣超股數'],
+                    'data': [['2330', '1000']]}
+        return {'stat': 'OK', 'tables': [{}, {'data': [['2330', 'x', '100', 'a', 'b', 'c', 'd', 'e', 'f', '50']]}]}
+
+    orig = dbmod.http_get_json
+    dbmod.http_get_json = partial_json
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = StockDB(os.path.join(tmp, 't.db'))
+            df = db.stock_advanced('20251124', pause=0)
+            # 本益比失敗時 outer merge 結果原本沒有日期欄，應被補上
+            assert '日期' in df.columns, df.columns
+            assert df.iloc[0]['日期'] == '2025-11-24'
+            assert df.iloc[0]['三大法人買賣超股數'] == '1000'
+            db.close()
+    finally:
+        dbmod.http_get_json = orig
+
+
+# ── 10. 季頻過濾：只留更新的季度 ────────────────
+def test_filter_new_quarters():
+    from twstock_ai import StockDB
+    with tempfile.TemporaryDirectory() as tmp:
+        db = StockDB(os.path.join(tmp, 't.db'))
+        combined = pd.DataFrame({
+            '股號': ['2330'] * 4,
+            '年份': ['2025', '2025', '2026', '2026'],
+            '季度': ['Q1', 'Q2', 'Q1', 'Q3'],
+            '營業收入': [1, 2, 3, 4], '營業費用': [0] * 4,
+            '稅後淨利': [0] * 4, '每股盈餘': [0] * 4,
+        })
+        # threshold = 2025Q1 → 只剩 Q2 之後的 3 列
+        out = db._filter_new_quarters(combined, StockDB.quarter_to_int('2025', 'Q1'))
+        assert len(out) == 3, out
+        assert 'Q1' not in out[out['年份'] == '2025']['季度'].values
+        # threshold = 2026Q3 → 全被過濾
+        out2 = db._filter_new_quarters(combined, StockDB.quarter_to_int('2026', 'Q3'))
+        assert len(out2) == 0
+        db.close()
+
+
+# ── 11. renew_daily 併發 + 分批寫入（mock 網路）──
+def test_renew_daily_parallel():
+    from twstock_ai import StockDB
+
+    with tempfile.TemporaryDirectory() as tmp:
+        db = StockDB(os.path.join(tmp, 't.db'))
+        # 假裝 db 已有到 2026-01-05 的資料
+        db.conn.execute(
+            "INSERT INTO 日頻 (股號, 日期, 開盤價) VALUES ('2330', '2026-01-05', 100)")
+        db.conn.commit()
+
+        # mock 股價下載：2 檔 × 4 個交易日（1/6~1/9）
+        dates = pd.date_range('2026-01-06', periods=4).strftime('%Y-%m-%d').tolist()
+        rows = []
+        for sid in ('2330', '2317'):
+            for d in dates:
+                rows.append({'股號': sid, '日期': d, '開盤價': 1, '最高價': 1,
+                             '最低價': 1, '收盤價': 1, '還原價': 1, '成交量': 1})
+        base = pd.DataFrame(rows)
+        db.stock_price = lambda sl, sd: base
+        db.stock_name = lambda: pd.DataFrame(
+            {'股號': ['2330', '2317'], '股名': ['a', 'b'], '產業別': ['x', 'x']})
+
+        # mock 進階資料：每天回 2 檔；其中一天回空（模擬失敗）
+        def fake_advanced(date, rate_limiter=None):
+            if date == '20260107':
+                return pd.DataFrame(columns=['股號', '日期'])
+            hyphen = f'{date[:4]}-{date[4:6]}-{date[6:8]}'
+            return pd.DataFrame({
+                '股號': ['2330', '2317'], '日期': [hyphen] * 2,
+                '殖利率': [1.0, 2.0], '日本益比': [10, 20], '股價淨值比': [1, 1],
+                '三大法人買賣超股數': [5, 6], '融資買入': [7, 8], '融卷賣出': [9, 9]})
+        db.stock_advanced = fake_advanced
+
+        db.renew_daily(workers=3, batch_write=1)  # 每天一批，驗證分批寫入
+
+        # date_list.pop() 會去掉最後一天 1/9 → 1/6,1/7,1/8 三天
+        out = db.get('日頻', where="股號='2330' AND 日期 > '2026-01-05'")
+        assert len(out) == 3, out
+        # 1/7 進階資料失敗 → 股價仍在但殖利率為 NaN（left merge 的效果）
+        r7 = db.get('日頻', where="股號='2330' AND 日期='2026-01-07'")
+        assert len(r7) == 1
+        assert pd.isna(r7.iloc[0]['殖利率']), '失敗日應保留股價、進階欄位為空'
+        r6 = db.get('日頻', where="股號='2330' AND 日期='2026-01-06'")
+        assert r6.iloc[0]['殖利率'] == 1.0
+        db.close()
+
+
 if __name__ == '__main__':
     tests = [
         ('import 測試', test_imports),
@@ -187,6 +297,10 @@ if __name__ == '__main__':
         ('stock_advanced 防護', test_stock_advanced_guard),
         ('embeddings 可插拔', test_embeddings_injectable),
         ('ai_debug 流程', test_ai_debug_structure),
+        ('RateLimiter 節流', test_rate_limiter),
+        ('stock_advanced 日期補救', test_stock_advanced_date_backfill),
+        ('季頻新季度過濾', test_filter_new_quarters),
+        ('renew_daily 併發分批寫入', test_renew_daily_parallel),
     ]
     print('=== twstock-ai 離線驗證 ===')
     for name, fn in tests:
@@ -194,5 +308,7 @@ if __name__ == '__main__':
     print()
     if FAILURES:
         print(f'{len(FAILURES)} 項失敗')
+        for name, e in FAILURES:
+            print(f'  - {name}: {type(e).__name__}: {e}')
         sys.exit(1)
     print('全部通過')
